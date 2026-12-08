@@ -1,6 +1,6 @@
 {
   "name": "minhas-erp-backend",
-  "version": "2.0.0",
+  "version": "2.1.0",
   "description": "Minhas Academy ERP — real multi-tenant backend with permanent PostgreSQL database (Supabase)",
   "main": "server.js",
   "scripts": {
