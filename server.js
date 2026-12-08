@@ -28,6 +28,13 @@
  *    Admin/Teacher/Accountant read) syncs school-wide settings across devices.
  *  - crud() gained readRoles (GET allowlist) and uniqueFields (POST 409 on
  *    duplicate fees studentId+month / payruns staffId+month).
+ *
+ * v2.2 (2026-12-08): public online admission form — GET /api/public/school/:id
+ *  and POST /api/public/apply (no auth, honeypot + per-IP rate limits).
+ *  Trash & Activity: GET ?deleted=true on every crud list (Admin only),
+ *  POST /api/:collection/:id/restore (write roles) and /purge (Admin only),
+ *  GET /api/audit-logs (Admin only).
+ *  No new dependencies.
  */
 require('dotenv').config();
 const express = require('express');
@@ -403,6 +410,141 @@ app.put('/api/school', auth, requireRole('Admin'), async (req, res) => {
   }catch(e){ console.error('update school failed:', e); res.status(500).json({ error: 'Could not update school. Please try again.' }); }
 });
 
+/* ================= PUBLIC ADMISSION FORM (v2.2 — no login required) ================= */
+// Public endpoints for the standalone admission form (?apply=<schoolId>).
+// They must never leak contact/email or any settings beyond the class list,
+// and must never leak Postgres error text.
+// Rate limits (hand-rolled, same in-memory pattern as the login limiter):
+//  - GET /api/public/school/:id — max 60 lookups per minute per IP.
+//  - POST /api/public/apply — max 5 applications per 15 minutes per IP+schoolId.
+const PUBLIC_SCHOOL_RATE_WINDOW_MS = 60 * 1000;
+const PUBLIC_SCHOOL_RATE_MAX = 60;
+const publicSchoolHits = new Map(); // ip -> { count, firstAt }
+const PUBLIC_APPLY_RATE_WINDOW_MS = 15 * 60 * 1000;
+const PUBLIC_APPLY_RATE_MAX = 5;
+const publicApplyHits = new Map(); // "ip|schoolId" -> { count, firstAt }
+const DEFAULT_CLASSES = ['Nursery','1','2','3','4','5','6','7','8','9','10'];
+
+function clientIp(req){
+  const forwarded = (req.headers['x-forwarded-for'] || '').split(',')[0].trim();
+  return forwarded || req.ip || 'unknown';
+}
+// Returns true when the key has exceeded its limit (and records the hit).
+function publicRateLimited(map, key, windowMs, max){
+  const now = Date.now();
+  const entry = map.get(key);
+  if(!entry || now - entry.firstAt > windowMs){
+    map.set(key, { count: 1, firstAt: now });
+    return false;
+  }
+  entry.count += 1;
+  return entry.count > max;
+}
+// Periodic cleanup so the maps cannot grow forever.
+setInterval(() => {
+  const now = Date.now();
+  for(const [key, entry] of publicSchoolHits){
+    if(now - entry.firstAt > PUBLIC_SCHOOL_RATE_WINDOW_MS) publicSchoolHits.delete(key);
+  }
+  for(const [key, entry] of publicApplyHits){
+    if(now - entry.firstAt > PUBLIC_APPLY_RATE_WINDOW_MS) publicApplyHits.delete(key);
+  }
+}, 60 * 1000).unref();
+
+function isUuid(value){
+  return typeof value === 'string' && /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(value);
+}
+
+// Public school profile for the admission form: branding + class list only.
+// Never returns contact, email, address, logoImage, or any other setting.
+app.get('/api/public/school/:id', async (req, res) => {
+  if(publicRateLimited(publicSchoolHits, clientIp(req), PUBLIC_SCHOOL_RATE_WINDOW_MS, PUBLIC_SCHOOL_RATE_MAX)){
+    return res.status(429).json({ error: 'Too many requests. Please try again later.' });
+  }
+  if(!isUuid(req.params.id)) return res.status(404).json({ error: 'School not found' });
+  try{
+    const schoolResult = await pool.query('SELECT * FROM schools WHERE id=$1', [req.params.id]);
+    const school = schoolResult.rows[0];
+    if(!school) return res.status(404).json({ error: 'School not found' });
+    // Classes come from the school's settings record (the same list the admin
+    // manages in Settings); fall back to the default list when unset/empty.
+    let classes = DEFAULT_CLASSES;
+    try{
+      const settingsResult = await pool.query(
+        "SELECT data FROM records WHERE school_id=$1 AND collection='settings' AND deleted_at IS NULL ORDER BY created_at ASC LIMIT 1",
+        [school.id]
+      );
+      const rec = settingsResult.rows[0];
+      if(rec && Array.isArray(rec.data.classes)){
+        const cleaned = rec.data.classes.filter(c => typeof c === 'string' && c.trim()).map(c => c.trim());
+        if(cleaned.length) classes = cleaned;
+      }
+    }catch(e){
+      console.error('public school settings lookup failed (non-fatal):', e.message);
+    }
+    res.json({
+      id: school.id, name: school.name, tagline: school.tagline,
+      logoLetter: school.logo_letter, primaryColor: school.primary_color,
+      goldColor: school.gold_color, classes
+    });
+  }catch(e){
+    console.error('public school lookup failed:', e);
+    res.status(500).json({ error: 'Could not load school. Please try again.' });
+  }
+});
+
+// Public admission application. Honeypot field "website" must stay empty:
+// a filled honeypot gets a fake {ok:true} with NO insert, so bots are not
+// tipped off. Rate limit counts only validated submissions (bad input and
+// honeypot hits do not consume the quota).
+app.post('/api/public/apply', async (req, res) => {
+  const body = req.body || {};
+  // Honeypot: silently accept, insert nothing.
+  if(typeof body.website === 'string' && body.website.trim() !== ''){
+    return res.json({ ok: true });
+  }
+  const fail = (message) => res.status(400).json({ error: message });
+  const optStr = (value, max) => {
+    if(value === undefined || value === null || value === '') return '';
+    if(typeof value !== 'string') return null;
+    const s = value.trim();
+    return s.length > max ? null : s;
+  };
+  if(!isUuid(body.schoolId)) return res.status(404).json({ error: 'School not found' });
+  if(typeof body.name !== 'string' || !body.name.trim()) return fail('Student name is required');
+  if(body.name.trim().length > 100) return fail('Student name must be 100 characters or fewer');
+  if(typeof body.cls !== 'string' || !body.cls.trim()) return fail('Class is required');
+  if(body.cls.trim().length > 50) return fail('Class must be 50 characters or fewer');
+  if(typeof body.phone !== 'string' || !body.phone.trim()) return fail('Guardian phone is required');
+  if(body.phone.trim().length > 20) return fail('Guardian phone must be 20 characters or fewer');
+  const guardianName = optStr(body.guardianName, 200);
+  const previousSchool = optStr(body.previousSchool, 200);
+  const notes = optStr(body.notes, 200);
+  if(guardianName === null || previousSchool === null || notes === null){
+    return fail('Guardian name, previous school and notes must each be 200 characters or fewer');
+  }
+  if(publicRateLimited(publicApplyHits, clientIp(req) + '|' + body.schoolId, PUBLIC_APPLY_RATE_WINDOW_MS, PUBLIC_APPLY_RATE_MAX)){
+    return res.status(429).json({ error: 'Too many applications from this device. Please try again later.' });
+  }
+  try{
+    const schoolResult = await pool.query('SELECT id FROM schools WHERE id=$1', [body.schoolId]);
+    if(!schoolResult.rows.length) return res.status(404).json({ error: 'School not found' });
+    const data = stripProtectedFields({
+      name: body.name.trim(), cls: body.cls.trim(), phone: body.phone.trim(),
+      guardianName, previousSchool, notes, stage: 'Inquiry', source: 'Online form'
+    });
+    const result = await pool.query(
+      'INSERT INTO records (school_id, collection, data) VALUES ($1,$2,$3) RETURNING id',
+      [body.schoolId, 'admissions', JSON.stringify(data)]
+    );
+    auditLog(body.schoolId, null, 'public_apply', 'admissions', result.rows[0].id);
+    res.json({ ok: true });
+  }catch(e){
+    console.error('public apply failed:', e);
+    res.status(500).json({ error: 'Could not submit your application. Please try again.' });
+  }
+});
+
 /* ================= GENERIC CRUD (scoped to caller's school, stored as JSON rows) ================= */
 function crud(collectionName, allowedRoles = { write: null }){
   const router = express.Router();
@@ -439,6 +581,17 @@ function crud(collectionName, allowedRoles = { write: null }){
     try{
       const limit = Math.min(Math.max(parseInt(req.query.limit, 10) || 500, 1), 1000);
       const offset = Math.max(parseInt(req.query.offset, 10) || 0, 0);
+      // v2.2 Trash: ?deleted=true lists soft-deleted rows, Admin only,
+      // regardless of the collection's normal read roles. Same row shape as
+      // a normal list, plus a deletedAt field. Normal reads are unchanged.
+      if(req.query.deleted === 'true'){
+        if(req.user.role !== 'Admin') return res.status(403).json({ error: 'Not authorized for this action' });
+        const result = await pool.query(
+          'SELECT id, data, deleted_at FROM records WHERE school_id=$1 AND collection=$2 AND deleted_at IS NOT NULL ORDER BY deleted_at DESC LIMIT $3 OFFSET $4',
+          [req.user.schoolId, collectionName, limit, offset]
+        );
+        return res.json(result.rows.map(r => ({ id: r.id, ...r.data, deletedAt: r.deleted_at })));
+      }
       const result = await pool.query(
         'SELECT id, data FROM records WHERE school_id=$1 AND collection=$2 AND deleted_at IS NULL ORDER BY created_at ASC LIMIT $3 OFFSET $4',
         [req.user.schoolId, collectionName, limit, offset]
@@ -492,6 +645,42 @@ function crud(collectionName, allowedRoles = { write: null }){
       auditLog(req.user.schoolId, req.user.id, 'delete', collectionName, req.params.id);
       res.json({ ok: true });
     }catch(e){ console.error(`crud ${collectionName} delete failed:`, e); res.status(500).json({ error: 'Could not delete data. Please try again.' }); }
+  });
+
+  // v2.2 Trash — restore: clears deleted_at, but ONLY for a row that is
+  // currently soft-deleted, in the caller's own school and collection.
+  // Role-gated exactly like a write (PUT/DELETE) on this collection.
+  // A client cannot restore through a normal PUT: stripProtectedFields()
+  // removes deleted_at from every CRUD body, so this dedicated endpoint is
+  // the only way a row comes back. 404 when the row does not exist or was
+  // never deleted (same "not found" answer either way — no probing).
+  router.post('/:id/restore', auth, async (req, res) => {
+    if(allowedRoles.write && !allowedRoles.write.includes(req.user.role)) return res.status(403).json({ error: 'Not authorized' });
+    try{
+      const result = await pool.query(
+        'UPDATE records SET deleted_at = NULL WHERE id=$1 AND school_id=$2 AND collection=$3 AND deleted_at IS NOT NULL RETURNING id, data',
+        [req.params.id, req.user.schoolId, collectionName]
+      );
+      if(!result.rows.length) return res.status(404).json({ error: 'Not found' });
+      auditLog(req.user.schoolId, req.user.id, 'restore', collectionName, req.params.id);
+      res.json({ id: result.rows[0].id, ...result.rows[0].data });
+    }catch(e){ console.error(`crud ${collectionName} restore failed:`, e); res.status(500).json({ error: 'Could not restore data. Please try again.' }); }
+  });
+
+  // v2.2 Trash — purge ("Delete forever"): a REAL hard DELETE, Admin only,
+  // and only for a row that is already soft-deleted. A live row can never
+  // be purged — it must go through the Trash first, so a mistaken click
+  // cannot wipe live data. 404 when the row does not exist or is not deleted.
+  router.post('/:id/purge', auth, requireRole('Admin'), async (req, res) => {
+    try{
+      const result = await pool.query(
+        'DELETE FROM records WHERE id=$1 AND school_id=$2 AND collection=$3 AND deleted_at IS NOT NULL RETURNING id',
+        [req.params.id, req.user.schoolId, collectionName]
+      );
+      if(!result.rows.length) return res.status(404).json({ error: 'Not found' });
+      auditLog(req.user.schoolId, req.user.id, 'purge', collectionName, req.params.id);
+      res.json({ ok: true });
+    }catch(e){ console.error(`crud ${collectionName} purge failed:`, e); res.status(500).json({ error: 'Could not permanently delete data. Please try again.' }); }
   });
 
   return router;
@@ -574,6 +763,27 @@ app.use('/api/settings', crud('settings', {
   write: ['Admin'],
   readRoles: ['Admin','Teacher','Accountant']
 }));
+
+// v2.2 Activity log — read-only view of the audit trail for this school.
+// Admin only; newest first. userName comes from a JOIN on users; a null
+// user (public-form actions, or a user deleted since) reads 'System / public
+// form'. ?limit= (default 200, cap 500) and ?offset= (default 0).
+app.get('/api/audit-logs', auth, requireRole('Admin'), async (req, res) => {
+  try{
+    const limit = Math.min(Math.max(parseInt(req.query.limit, 10) || 200, 1), 500);
+    const offset = Math.max(parseInt(req.query.offset, 10) || 0, 0);
+    const result = await pool.query(
+      `SELECT a.id, a.action, a.collection, a.record_id, a.created_at, u.name AS user_name
+       FROM audit_logs a LEFT JOIN users u ON u.id = a.user_id
+       WHERE a.school_id=$1 ORDER BY a.created_at DESC LIMIT $2 OFFSET $3`,
+      [req.user.schoolId, limit, offset]
+    );
+    res.json(result.rows.map(r => ({
+      id: r.id, action: r.action, collection: r.collection, recordId: r.record_id,
+      userName: r.user_name || 'System / public form', createdAt: r.created_at
+    })));
+  }catch(e){ console.error('audit-logs failed:', e); res.status(500).json({ error: 'Could not load activity log. Please try again.' }); }
+});
 
 app.get('/', (req, res) => {
   res.json({ status: 'ok', message: 'Minhas Academy ERP API is running (Postgres edition).' });
