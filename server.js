@@ -546,6 +546,46 @@ app.post('/api/public/apply', async (req, res) => {
 });
 
 /* ================= GENERIC CRUD (scoped to caller's school, stored as JSON rows) ================= */
+// v2.3.1 (P0-B): server-side attendance guard. An attendance row is
+// {date, cls, records} where records maps studentId -> 'P'/'A'/'L'. The
+// frontend now sanitises every save, but a direct API write could still
+// store a foreign student key in a class row (a Class 8 student in a
+// Class 6 row inflated the live dashboard to 2 present for 1 marked
+// student). This drops such keys — and any non-P/A/L value — before the
+// write, checking the key against the school's OWN students table, so a
+// record can only ever name a student enrolled in that row's class.
+// It DROPS rather than rejects: a 400 would block an otherwise valid save
+// over one stale key, and the frontend self-heal already repairs rows the
+// same way. Fail-open: if the students lookup itself errors, the write
+// proceeds unchanged (an attendance save must never fail because the guard
+// did). "Enrolled" ignores status, matching the frontend — a mark stored
+// before a student went Inactive is history, not pollution. Safe for the
+// staff-attendance sync: that goes through /api/settings, never this
+// endpoint, and no other collection wires a sanitize hook.
+async function sanitizeAttendanceRecords(schoolId, data){
+  if(!data || typeof data!=='object' || !data.records || typeof data.records!=='object') return data;
+  if(data.cls===undefined || data.cls===null || data.cls==='') return data;
+  try{
+    const result = await pool.query(
+      'SELECT id, data FROM records WHERE school_id=$1 AND collection=$2 AND deleted_at IS NULL',
+      [schoolId, 'students']
+    );
+    const enrolled = new Set();
+    result.rows.forEach(r=>{
+      if(r.data && String(r.data.cls)===String(data.cls)) enrolled.add(String(r.id));
+    });
+    const cleaned = {};
+    Object.keys(data.records).forEach(sid=>{
+      const v = data.records[sid];
+      if((v==='P' || v==='A' || v==='L') && enrolled.has(String(sid))) cleaned[sid] = v;
+    });
+    return { ...data, records: cleaned };
+  }catch(e){
+    console.error('sanitizeAttendanceRecords failed (fail-open):', e);
+    return data;
+  }
+}
+
 function crud(collectionName, allowedRoles = { write: null }){
   const router = express.Router();
   const readFilter = allowedRoles.readFilter || null;
@@ -559,6 +599,10 @@ function crud(collectionName, allowedRoles = { write: null }){
   // duplicate records created by direct API calls; the frontend enforces
   // the same rule. NOT atomic under concurrent requests — see README.
   const uniqueFields = allowedRoles.uniqueFields || null;
+  // sanitize: optional async (schoolId, data) => cleaned data, applied to
+  // POST and PUT bodies before the write (v2.3.1: attendance only). It may
+  // drop fields but must never throw — crud() treats a throw as fail-open.
+  const sanitize = allowedRoles.sanitize || null;
 
   async function violatesUniqueness(schoolId, data){
     if(!uniqueFields || !uniqueFields.length) return false;
@@ -607,10 +651,17 @@ function crud(collectionName, allowedRoles = { write: null }){
     if(allowedRoles.write && !allowedRoles.write.includes(req.user.role)) return res.status(403).json({ error: 'Not authorized' });
     try{
       const dataWithOwner = { ...stripProtectedFields(req.body), ownerId: req.user.id };
-      if(await violatesUniqueness(req.user.schoolId, dataWithOwner)) return res.status(409).json({ error: 'A record with these details already exists' });
+      // v2.3.1 (P0-B): sanitise before the write (attendance: drop record
+      // keys for students not enrolled in the row's class). Fail-open.
+      let dataToSave = dataWithOwner;
+      if(sanitize){
+        try{ const s = await sanitize(req.user.schoolId, dataWithOwner); if(s && typeof s==='object') dataToSave = s; }
+        catch(e){ console.error(`crud ${collectionName} sanitize failed (fail-open):`, e); }
+      }
+      if(await violatesUniqueness(req.user.schoolId, dataToSave)) return res.status(409).json({ error: 'A record with these details already exists' });
       const result = await pool.query(
         'INSERT INTO records (school_id, collection, data) VALUES ($1,$2,$3) RETURNING id, data',
-        [req.user.schoolId, collectionName, JSON.stringify(dataWithOwner)]
+        [req.user.schoolId, collectionName, JSON.stringify(dataToSave)]
       );
       auditLog(req.user.schoolId, req.user.id, 'create', collectionName, result.rows[0].id);
       res.json({ id: result.rows[0].id, ...result.rows[0].data });
@@ -620,9 +671,24 @@ function crud(collectionName, allowedRoles = { write: null }){
   router.put('/:id', auth, async (req, res) => {
     if(allowedRoles.write && !allowedRoles.write.includes(req.user.role)) return res.status(403).json({ error: 'Not authorized' });
     try{
+      let body = stripProtectedFields(req.body);
+      // v2.3.1 (P0-B): sanitise attendance records on update too. The PUT
+      // body usually carries only {records} — the row's class comes from
+      // the stored row. Fail-open: any lookup error keeps the body as-is.
+      if(sanitize && body.records && typeof body.records==='object'){
+        try{
+          const ex = await pool.query(
+            'SELECT data FROM records WHERE id=$1 AND school_id=$2 AND collection=$3 AND deleted_at IS NULL',
+            [req.params.id, req.user.schoolId, collectionName]
+          );
+          const cls = (body.cls!==undefined && body.cls!==null) ? body.cls : (ex.rows[0] ? ex.rows[0].data.cls : undefined);
+          const s = await sanitize(req.user.schoolId, { cls, records: body.records });
+          if(s && s.records && typeof s.records==='object') body = { ...body, records: s.records };
+        }catch(e){ console.error(`crud ${collectionName} sanitize failed (fail-open):`, e); }
+      }
       const result = await pool.query(
         `UPDATE records SET data = data || $1::jsonb WHERE id=$2 AND school_id=$3 AND collection=$4 AND deleted_at IS NULL RETURNING id, data`,
-        [JSON.stringify(stripProtectedFields(req.body)), req.params.id, req.user.schoolId, collectionName]
+        [JSON.stringify(body), req.params.id, req.user.schoolId, collectionName]
       );
       if(!result.rows.length) return res.status(404).json({ error: 'Not found' });
       auditLog(req.user.schoolId, req.user.id, 'update', collectionName, req.params.id);
@@ -709,6 +775,9 @@ app.use('/api/attendance', crud('attendance', {
   // must not create a duplicate row (the old duplicates inflated the
   // dashboard present-count). Frontend also dedupes + guards double-tap.
   uniqueFields: ['date','cls'],
+  // v2.3.1 (P0-B): drop record keys for students not enrolled in the row's
+  // class, on create and on update (see sanitizeAttendanceRecords).
+  sanitize: sanitizeAttendanceRecords,
   transform: (row, user) => {
     if(user.role === 'Parent' && row.records && typeof row.records === 'object'){
       const own = user.linkedStudentId ? row.records[user.linkedStudentId] : undefined;
