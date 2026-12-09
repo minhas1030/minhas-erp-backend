@@ -705,6 +705,10 @@ app.use('/api/expenses', crud('expenses', {
 }));
 app.use('/api/attendance', crud('attendance', {
   write: ['Admin','Teacher'],
+  // v2.3 (P1-1): one row per class per date — a retried/double-tapped save
+  // must not create a duplicate row (the old duplicates inflated the
+  // dashboard present-count). Frontend also dedupes + guards double-tap.
+  uniqueFields: ['date','cls'],
   transform: (row, user) => {
     if(user.role === 'Parent' && row.records && typeof row.records === 'object'){
       const own = user.linkedStudentId ? row.records[user.linkedStudentId] : undefined;
