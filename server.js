@@ -23,7 +23,7 @@
  *  - Error responses never leak Postgres/database error text.
  *
  * Fix-up (2026-12-08):
- *  - results/bookloans now filter Parents to their linked child; payruns
+ *  - results/bookloans/certificates now filter Parents to their linked child; payruns
  *    return 403 for Parents; new /api/settings collection (Admin write,
  *    Admin/Teacher/Accountant read) syncs school-wide settings across devices.
  *  - crud() gained readRoles (GET allowlist) and uniqueFields (POST 409 on
@@ -35,6 +35,16 @@
  *  POST /api/:collection/:id/restore (write roles) and /purge (Admin only),
  *  GET /api/audit-logs (Admin only).
  *  No new dependencies.
+ *
+ * v2.4 (2026-12-09): Staff Leave — new /api/leaves collection (same JSONB
+ *  records pattern, no schema change). Admin-only writes: no user↔staff
+ *  link exists (users has only linked_student_id + assigned_class), so a
+ *  non-Admin's "own" record cannot be verified — Teacher/Accountant write
+ *  is deliberately NOT opened. Parents get 403; Teacher/Accountant reads
+ *  are filtered to their linked staff record (linkedStaffId — absent
+ *  today, so they read nothing and cannot see another member's leave).
+ *  Approve/reject is an Admin-only status change in the frontend; leave
+ *  never touches payruns or staff attendance.
  */
 require('dotenv').config();
 const express = require('express');
@@ -810,8 +820,9 @@ app.use('/api/materialcharges', crud('materialcharges', {
 }));
 app.use('/api/timetables', crud('timetables', { write: ['Admin','Teacher'] }));
 // New collections (v2.1) — same response shapes as the collections above.
-// Parent visibility (fix-up 2026-12-08): results and bookloans are filtered to
-// the parent's own linked child (same pattern as fees); payruns are blocked
+// Parent visibility (fix-up 2026-12-08; certificates added v2.4): results,
+// bookloans and certificates are filtered to the parent's own linked child
+// (same pattern as fees); payruns are blocked for Parents entirely
 // for Parents entirely (403 — staff salaries are confidential, a filtered
 // empty list would still confirm the endpoint shape and invite probing).
 app.use('/api/results', crud('results', {
@@ -827,6 +838,31 @@ app.use('/api/bookloans', crud('bookloans', {
   write: ['Admin','Teacher'],
   readFilter: (row, user) => user.role !== 'Parent' || String(row.studentId) === String(user.linkedStudentId)
 })); // library loans (borrower, due date, return)
+// v2.4 — issued school certificates (leaving / bonafide / character).
+// Same pattern as results/bookloans: Admin/Teacher write, Parents read
+// only their own linked child's certificates. certNo is unique per
+// school (409 on a duplicate) so a number is never issued twice.
+app.use('/api/certificates', crud('certificates', {
+  write: ['Admin','Teacher'],
+  readFilter: (row, user) => user.role !== 'Parent' || String(row.studentId) === String(user.linkedStudentId),
+  uniqueFields: ['certNo']
+}));
+// v2.4 Staff Leave — same JSONB records pattern as every other collection:
+// no schema change, no migration. Writes are Admin-only (see header note:
+// no user↔staff link exists, so a non-Admin's "own" record cannot be
+// verified — opening Teacher/Accountant writes would let any teacher
+// create or decide leave for any staff member). Parents get 403 via
+// readRoles. Teacher/Accountant reads filter to the staff record linked to
+// their login (user.linkedStaffId — does not exist today, so they read
+// nothing rather than another member's leave; if the link is ever added,
+// this filter scopes them automatically). Approve/reject is an Admin-only
+// status change, enforced by the write-role gate (only Admin can PUT) and
+// hidden from non-Admins in the frontend.
+app.use('/api/leaves', crud('leaves', {
+  write: ['Admin'],
+  readRoles: ['Admin','Teacher','Accountant'],
+  readFilter: (row, user) => user.role === 'Admin' || (user.linkedStaffId && String(row.staffId) === String(user.linkedStaffId))
+})); // staff leave requests (type, dates, reason, status, admin note)
 // School-wide settings that used to live only on one device (fee structure,
 // classes/sections, academic year, grade scale, staff attendance, payment
 // details, setup state, roll counter). One record per school; Admin writes,
